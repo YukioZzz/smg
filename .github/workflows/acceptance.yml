@@ -1,0 +1,85 @@
+name: SMG resource scheduling acceptance
+'on':
+  push:
+    branches:
+    - verify/smg-resources-1202
+permissions:
+  contents: read
+jobs:
+  legacy:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: amd
+  exclusive:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: amd
+      resources: '{"nodes":1,"gpus_per_node":1,"exclusive":true}'
+      container_image: python:3.12-slim
+      container_options: --env PROBE_EXCLUSIVE=1
+  shared-default:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: amd
+      resources: '{"nodes":1,"gpus_per_node":1}'
+      container_options: --env PROBE_EXCLUSIVE=1
+  shared-explicit:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: amd
+      resources: '{"gpus_per_node":1}'
+      container_image: python:3.11-slim
+      container_options: --env PROBE_EXCLUSIVE=1
+  invalid-zero:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: amd
+      resources: '{"gpus_per_node":0}'
+  invalid-json:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: amd
+      resources: '{oops'
+  invalid-vendor:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: nvidia
+      resources: '{"gpus_per_node":1}'
+  disabled:
+    uses: ./.github/workflows/resource-probe.yml
+    with:
+      engine: vllm
+      gpu_tier: '1'
+      runner: ubuntu-latest
+      timeout: 5
+      gpu_vendor: amd
+      resources: '{oops'
+      enabled: false

@@ -1,0 +1,242 @@
+name: E2E GPU Job
+
+on:
+  workflow_call:
+    inputs:
+      engine:
+        required: true
+        type: string
+        description: "Engine to test: sglang, vllm, trtllm, or tokenspeed"
+      gpu_tier:
+        required: true
+        type: string
+        description: "GPU tier: 1, 2, or 4"
+      runner:
+        required: true
+        type: string
+        description: "Runner label: 1-gpu-h100, 2-gpu-h100, or 4-gpu-h100"
+      timeout:
+        required: true
+        type: number
+        description: "Job timeout in minutes"
+      test_timeout:
+        required: false
+        type: number
+        default: 25
+        description: "pytest step timeout in minutes (must be < job timeout)"
+      extra_deps:
+        required: false
+        type: string
+        default: ""
+        description: "Extra pip dependencies"
+      test_dirs:
+        required: false
+        type: string
+        default: "e2e_test/"
+        description: "pytest test path (e.g., e2e_test/chat_completions)"
+      test_filter:
+        required: false
+        type: string
+        default: ""
+        description: "pytest -k filter expression"
+      extra_models:
+        required: false
+        type: string
+        default: ""
+        description: "Extra model ids to download by id (space-separated), for skip_tier_download models"
+      startup_profile:
+        required: false
+        type: string
+        default: ""
+        description: "Optional declared startup profile; blank preserves ordinary startup behavior"
+      parser:
+        required: false
+        type: string
+        default: ""
+        description: "The gateway's --parser, legacy or symphony; blank leaves its default, symphony"
+      setup_agentic_deps:
+        required: false
+        type: boolean
+        default: false
+        description: "Set up Brave MCP (and Oracle DB unless setup_oracle_deps is false) for agentic tests"
+      setup_oracle_deps:
+        required: false
+        type: boolean
+        default: true
+        description: "Prepare Oracle when agentic dependencies are enabled; disable only for a reviewed memory-only suite"
+      provider_api_keys:
+        required: false
+        type: boolean
+        default: false
+        description: "Export provider API keys for mixed local/external worker tests"
+      vllm_kv_backend:
+        required: false
+        type: string
+        default: "nixl"
+        description: "KV transfer backend for vLLM PD workers: nixl, mooncake or moriio"
+      vllm_moriio_mode:
+        required: false
+        type: string
+        default: ""
+        description: "MoRI-IO transfer mode for vLLM PD workers on the moriio backend: read or write (empty = read)"
+      vllm_moriio_backend:
+        required: false
+        type: string
+        default: ""
+        description: "MoRI-IO transfer engine for vLLM PD workers on the moriio backend: rdma (through the NICs) or xgmi (GPU to GPU on one node) (empty = rdma)"
+      kv_backend:
+        required: false
+        type: string
+        default: ""
+        description: "KV transfer backend for every PD worker, whatever the engine (nixl, mooncake or moriio); empty keeps each engine's default"
+      vllm_extra_kv_backends:
+        required: false
+        type: string
+        default: ""
+        description: "Additional vLLM KV transfer backends to install beside the lane's own (e.g. mooncake), for fleets that mix transports"
+      connection_mode:
+        required: false
+        type: string
+        default: ""
+        description: "Wire override for local backends: zmq runs the local cases over ZMQ"
+      zmq_engine_count:
+        required: false
+        type: string
+        default: ""
+        description: "DP engines per ZMQ worker (grouped vLLM launch; empty = 1)"
+      mm_processing:
+        required: false
+        type: string
+        default: ""
+        description: "Multimodal processing location for vLLM gRPC workers: worker launches them with SMG_VLLM_MM_PROCESSOR=inprocess so the gateway forwards media references; empty keeps router-side preprocessing"
+      min_selected:
+        required: false
+        type: number
+        default: 0
+        description: "Minimum effective (selected) test count; exported as E2E_MIN_SELECTED for the pytest harness floor check (0 = disabled)"
+      tokenspeed_prebuilt_image:
+        required: false
+        type: string
+        default: ""
+        description: "Prebuilt TokenSpeed carrier image to extract onto the runner (resolved by detect-changes); empty = build from source"
+      servicer_unit_tests:
+        required: false
+        type: boolean
+        default: false
+        description: "Also run grpc_servicer/tests here, where the importorskip('vllm') / importorskip('sglang') cases meet a real engine; set on one lane per engine"
+      servicer_impl:
+        description: "Which gRPC servicer the workers of the job's engine run (rust or python), handed to that engine's harness flag; empty follows the servicer package's default. For trtllm, rust starts this repository's launcher and anything else the engine's own gRPC server"
+        required: false
+        type: string
+        default: ""
+      worker_log_filter:
+        description: "A tracing filter for the Rust servicer in every worker the harness starts (the worker process's RUST_LOG; the gateway's logging is untouched); a row whose tests read the servicer's per-request line passes info,engine_servicer::request=debug; empty leaves the servicer's default"
+        required: false
+        type: string
+        default: ""
+      gpu_vendor:
+        description: "GPU vendor of the runner: nvidia, or amd for a lane that runs in an engine's ROCm image"
+        required: false
+        type: string
+        default: "nvidia"
+      container_image:
+        description: "Image the job runs in, with container_options; empty keeps vars.SMG_CI_GPU_CONTAINER_IMAGE"
+        required: false
+        type: string
+        default: ""
+      container_options:
+        description: "docker options for container_image (devices, IPC, memlock)"
+        required: false
+        type: string
+        default: ""
+      resources:
+        required: false
+        type: string
+        default: ""
+        description: 'AMD resources; default shared, exclusive:true uses the original runner: {"nodes":1,"gpus_per_node":1}'
+      enabled:
+        description: "Whether this row runs: false skips the job before it takes a runner (a caller's matrix row the changed paths do not reach)"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  validate-resources:
+    if: ${{ inputs.enabled && inputs.resources != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Validate AMD resources
+        env:
+          RESOURCE_SPEC: ${{ inputs.resources }}
+          RESOURCE_VENDOR: ${{ inputs.gpu_vendor }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          r = json.loads(os.environ["RESOURCE_SPEC"])
+          if not isinstance(r, dict) or set(r) - {"nodes", "gpus_per_node", "exclusive"}:
+              raise SystemExit("resources supports nodes, gpus_per_node and exclusive")
+          if os.environ["RESOURCE_VENDOR"] != "amd":
+              raise SystemExit("resources requires an AMD job")
+          if type(r.get("nodes", 1)) is not int or r.get("nodes", 1) != 1:
+              raise SystemExit("Actions resources currently requires one node")
+          count = r.get("gpus_per_node")
+          if type(count) is not int or not 1 <= count <= 64:
+              raise SystemExit("gpus_per_node must be an integer from 1 to 64")
+          if type(r.get("exclusive", False)) is not bool:
+              raise SystemExit("exclusive must be a boolean")
+          PY
+  run:
+    needs: validate-resources
+    # A skipped validator is expected for legacy callers without resources.
+    if: ${{ !cancelled() && inputs.enabled && (needs.validate-resources.result == 'success' || (inputs.resources == '' && needs.validate-resources.result == 'skipped')) }}
+    runs-on: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (vars[format('SMG_RUNNER_AMD_SHARED_GPU_{0}', fromJSON(inputs.resources).gpus_per_node)] || format('{0}-gpu-mi300x-shared', fromJSON(inputs.resources).gpus_per_node)) || inputs.runner }}
+    container: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(format('{{"image":{0}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE))) || (inputs.container_image != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image), toJSON(inputs.container_options))) || vars.SMG_CI_GPU_CONTAINER_IMAGE) }}
+    timeout-minutes: ${{ inputs.timeout }}
+    permissions:
+      contents: read
+    env:
+      E2E_ENGINE: ${{ inputs.engine }}
+      E2E_RUNTIME: ${{ inputs.engine }}
+      E2E_STARTUP_PROFILE: ${{ inputs.startup_profile }}
+      E2E_GPU_TIER: ${{ inputs.gpu_tier }}
+      AMD_CI_NODES: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (fromJSON(inputs.resources).nodes || 1) || '' }}
+      AMD_CI_GPU_COUNT: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(inputs.resources).gpus_per_node || '' }}
+      E2E_VLLM_KV_BACKEND: ${{ inputs.vllm_kv_backend }}
+      E2E_VLLM_MORIIO_MODE: ${{ inputs.vllm_moriio_mode }}
+      E2E_VLLM_MORIIO_BACKEND: ${{ inputs.vllm_moriio_backend }}
+      E2E_KV_BACKEND: ${{ inputs.kv_backend }}
+      E2E_VLLM_EXTRA_KV_BACKENDS: ${{ inputs.vllm_extra_kv_backends }}
+      E2E_CONNECTION_MODE: ${{ inputs.connection_mode }}
+      E2E_ZMQ_ENGINE_COUNT: ${{ inputs.zmq_engine_count }}
+      E2E_MM_PROCESSING: ${{ inputs.mm_processing }}
+      # The harness passes this to the gateway as --parser (blank: the gateway's default, symphony).
+      E2E_PARSER: ${{ inputs.parser }}
+      # The servicer choice reaches the harness flag of the job's engine only.
+      E2E_SGLANG_SERVICER_IMPL: ${{ inputs.engine == 'sglang' && inputs.servicer_impl || '' }}
+      E2E_VLLM_SERVICER_IMPL: ${{ inputs.engine == 'vllm' && inputs.servicer_impl || '' }}
+      E2E_TOKENSPEED_SERVICER_IMPL: ${{ inputs.engine == 'tokenspeed' && inputs.servicer_impl || '' }}
+      E2E_TRTLLM_SERVICER_IMPL: ${{ inputs.engine == 'trtllm' && inputs.servicer_impl || '' }}
+      TOKENSPEED_PREBUILT_IMAGE: ${{ inputs.tokenspeed_prebuilt_image }}
+      SMG_CI_GPU_CARRIER_BASE_IMAGE: ${{ vars.SMG_CI_GPU_CARRIER_BASE_IMAGE }}
+      SMG_CI_GPU_RUNNER_CUDA_DRIVER_VERSION: ${{ vars.SMG_CI_GPU_RUNNER_CUDA_DRIVER_VERSION }}
+      SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY: ${{ vars.SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY }}
+      ROUTER_LOCAL_MODEL_PATH: /models
+    steps:
+      - name: Verify selected image and admission mode
+        env:
+          EXPLICIT_IMAGE: ${{ inputs.container_image }}
+          RESOURCE_SPEC: ${{ inputs.resources }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, json
+          expected = 11 if os.environ['EXPLICIT_IMAGE'] == 'python:3.11-slim' else 12
+          assert sys.version_info[:2] == (3, expected), sys.version
+          spec = json.loads(os.environ['RESOURCE_SPEC'] or '{}')
+          if spec and not spec.get('exclusive', False):
+              assert 'PROBE_EXCLUSIVE' not in os.environ
+          elif spec:
+              assert os.environ.get('PROBE_EXCLUSIVE') == '1'
+          print('scheduler/container probe PASS', sys.version, spec)
+          PY
